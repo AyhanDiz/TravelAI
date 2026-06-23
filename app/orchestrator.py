@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from typing import Callable
 
 from app.agents.agentic_quality_agent import run_agentic_quality_review
 from app.agents.agentic_tool_agent import run_agentic_tool_workflow
@@ -20,14 +22,15 @@ from app.models.user_profile import UserProfile
 from app.rag.memory_retrieval import build_memory_query, ingest_preference_sources, retrieve_user_memory
 from app.rag.preference_documents import load_preference_sources
 from app.rag.user_memory import load_user_profile, update_user_profile
+from app.services.avoidance import activity_conflicts_with_avoid
 from app.services.destination_normalizer import normalize_destination
 from app.services.interest_coverage import coverage_for_itinerary
 from app.services.cost_tracker import estimate_tool_cost_report, google_places_trace, openai_llm_trace, trace_to_dict
 from app.tools.optimization_tool import optimize_itinerary
-from app.tools.openai_runtime import openai_usage_records, reset_openai_usage_records
+from app.tools.openai_runtime import fast_planning_enabled, openai_usage_records, reset_openai_usage_records
 from app.tools.places_tool import search_places_with_metadata
 from app.tools.validation_tool import validate_itinerary
-from app.tools.weather_tool import get_weather
+from app.tools.weather_tool import build_fallback_weather, get_weather
 
 
 @dataclass(slots=True)
@@ -48,6 +51,7 @@ class TravelPlanResult:
     agentic_quality_review: dict
     agentic_tool_workflow: dict
     cost_report: dict
+    destination_decision: dict
 
 
 def build_travel_plan(
@@ -64,17 +68,21 @@ def build_travel_plan(
     destination_scope: str = "city",
     needs_destination_recommendation: bool = False,
     must_have: list[str] | None = None,
+    destination_reasoning: str = "",
+    progress_callback: Callable[[float, str], None] | None = None,
 ) -> TravelPlanResult:
+    _report_progress(progress_callback, 0.02, "Starte Reiseplanung")
     load_dotenv()
     reset_openai_usage_records()
     workflow_steps = ["Started travel planning workflow."]
     request_hints = _merge_unique(must_have or [])
-    must_have: list[str] = []
+    must_have = request_hints
     original_destination = destination
     request_for_destination = TravelRequest(
         destination=destination,
         destination_scope=destination_scope,
         needs_destination_recommendation=needs_destination_recommendation,
+        destination_reasoning=destination_reasoning,
         duration_days=days,
         budget=budget,
         interests=manual_interests,
@@ -82,6 +90,7 @@ def build_travel_plan(
         avoid=manual_avoid or [],
         travel_style=travel_style,
     )
+    _report_progress(progress_callback, 0.08, "Bestimme Ziel")
     destination_decision = resolve_destination(request_for_destination)
     if destination_decision.get("changed"):
         workflow_steps.append(
@@ -90,13 +99,18 @@ def build_travel_plan(
         )
     elif destination_decision.get("summary"):
         workflow_steps.append(f"Destination Decision Agent: {destination_decision['summary']}")
+    if destination_reasoning.strip():
+        workflow_steps.append(f"Destination description: {destination_reasoning.strip()}")
     destination = normalize_destination(str(destination_decision.get("destination") or destination))
     if original_destination.strip() and destination != original_destination.strip():
         workflow_steps.append(f"Normalized destination '{original_destination}' to '{destination}'.")
 
+    fast_mode = fast_planning_enabled()
+
     # 1. Load old user memory and combine it with the current form input.
     memory_profile = load_user_profile(user_id)
     workflow_steps.append(f"Loaded saved ChromaDB profile memory for user_id={user_id}.")
+    _report_progress(progress_callback, 0.16, "Lade gespeichertes Profil")
     new_sources = preference_sources or []
     current_request_interests = _merge_unique(manual_interests)
     if current_request_interests:
@@ -113,7 +127,7 @@ def build_travel_plan(
     manual_avoid = _merge_unique(memory_profile.avoid, manual_avoid or [])
 
     # 2. Embed new uploads and retrieve relevant chunks with ChromaDB RAG.
-    saved_sources = load_preference_sources(user_id)
+    saved_sources = [] if fast_mode else load_preference_sources(user_id)
     all_sources = [*saved_sources, *new_sources]
     workflow_steps.append(
         f"Loaded {len(saved_sources)} stored preference-memory chunk(s) and {len(new_sources)} new source(s)."
@@ -138,21 +152,27 @@ def build_travel_plan(
             workflow_steps.append(f"ChromaDB RAG returned {len(memory_context)} relevant memory chunk(s).")
         except Exception as exc:
             workflow_steps.append(f"Memory RAG skipped because ChromaDB/embeddings failed: {exc}")
-    if current_request_interests:
-        preference_context = new_sources
-    elif new_sources:
-        preference_context = new_sources
-    else:
-        preference_context = memory_context or all_sources
+    preference_context = [*new_sources, *memory_context] or all_sources
 
     # 3. Let GPT turn uploaded notes, ratings, and form values into a profile.
-    extracted_profile = extract_preferences(
-        manual_interests=manual_interests,
-        travel_style=travel_style,
-        budget_preference=budget_preference,
-        preference_sources=preference_context,
-    )
-    workflow_steps.append("Preference Agent created the current user profile.")
+    _report_progress(progress_callback, 0.28, "Extrahiere Praeferenzen")
+    if fast_mode:
+        extracted_profile = UserProfile(
+            interests=manual_interests,
+            budget_preference=budget_preference,
+            travel_style=travel_style,
+            avoid=manual_avoid,
+            source_notes=["Fast planning mode skipped AI preference extraction."],
+        )
+        workflow_steps.append("Fast planning mode skipped the Preference Agent.")
+    else:
+        extracted_profile = extract_preferences(
+            manual_interests=manual_interests,
+            travel_style=travel_style,
+            budget_preference=budget_preference,
+            preference_sources=preference_context,
+        )
+        workflow_steps.append("Preference Agent created the current user profile.")
     profile = update_user_profile(
         existing=memory_profile,
         extracted=extracted_profile,
@@ -167,24 +187,55 @@ def build_travel_plan(
     interests = profile.merged_interests(manual_interests)
 
     # 4. Get real place candidates from Google Places.
+    _report_progress(progress_callback, 0.36, "Suche Aktivitaeten")
     search_interests = _merge_unique(interests, _supporting_search_interests(request_hints, profile.avoid))
-    external_activities, places_metadata = search_places_with_metadata(destination, search_interests, avoid=profile.avoid)
+    external_activities, places_metadata = search_places_with_metadata(
+        destination,
+        search_interests,
+        avoid=profile.avoid,
+        progress_callback=lambda completed, total, message: _report_progress(
+            progress_callback,
+            0.36 + (completed / max(1, total)) * 0.16,
+            message,
+        ),
+    )
     workflow_steps.append(
         f"Google Places searched interest categories: {', '.join(search_interests[:10])}."
     )
-    agentic_tool_workflow = run_agentic_tool_workflow(
-        destination=destination,
-        days=days,
-        activities=external_activities,
-        interests=interests,
-        request_hints=request_hints,
-        budget=budget,
-        profile=profile,
-    )
-    if agentic_tool_workflow.get("enabled"):
-        workflow_steps.append("OpenAI Agents SDK Tool Workflow Agent inspected Places and budget quality.")
+    _report_progress(progress_callback, 0.54, "Bewerte Kandidaten")
+    try:
+        weather = get_weather(destination, days)
+    except Exception as exc:
+        workflow_steps.append(f"Weather lookup failed and fell back to synthetic data: {exc}")
+        weather = build_fallback_weather(destination, days, warning=str(exc))
+    if fast_mode:
+        agentic_tool_workflow = {
+            "enabled": False,
+            "summary": "Fast planning mode skipped the internal tool workflow.",
+            "tool_calls": [],
+            "planning_guidance": [],
+            "risks": [],
+            "tool_decision": "Fast planning mode keeps the verified candidate pool without additional agentic review.",
+            "interest_coverage": {},
+        }
+        workflow_steps.append("Fast planning mode skipped the OpenAI Agents SDK tool workflow.")
     else:
-        workflow_steps.append(agentic_tool_workflow.get("summary", "Internal tool workflow completed."))
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            agentic_tool_future = executor.submit(
+                run_agentic_tool_workflow,
+                destination=destination,
+                days=days,
+                activities=external_activities,
+                interests=interests,
+                request_hints=request_hints,
+                budget=budget,
+                profile=profile,
+            )
+            agentic_tool_workflow = agentic_tool_future.result()
+        if agentic_tool_workflow.get("enabled"):
+            workflow_steps.append("OpenAI Agents SDK Tool Workflow Agent inspected Places and budget quality.")
+        else:
+            workflow_steps.append(agentic_tool_workflow.get("summary", "Internal tool workflow completed."))
 
     tool_traces = []
     tool_traces.append(
@@ -203,26 +254,31 @@ def build_travel_plan(
             f"Removed {len(hard_removed_activities)} activity candidate(s) because of user avoid preferences."
         )
     # 5. Let GPT judge whether the candidate activities really fit the user.
-    evaluated_activities, activity_evaluation = evaluate_activities(
-        destination=destination,
-        activities=activities,
-        profile=profile,
-        budget=budget,
-        constraints={"avoid": profile.avoid, "duration_days": days},
-    )
-    if evaluated_activities:
-        activities = evaluated_activities
-    if hard_removed_activities:
-        activity_evaluation["removed"] = [
-            *_removed_activity_payload(hard_removed_activities),
-            *(activity_evaluation.get("removed") or []),
-        ]
-    workflow_steps.append(
-        f"Activity Evaluation Agent kept {len(activities)} candidate(s) and removed "
-        f"{len(activity_evaluation.get('removed', []))} weak match(es)."
-    )
-    # 6. Get weather, create a plan, validate it, and optimize if needed.
-    weather = get_weather(destination, days=days)
+    _report_progress(progress_callback, 0.60, "Filtere Aktivitaeten")
+    if fast_mode:
+        activity_evaluation = {"evaluations": [], "removed": [], "skipped": True}
+        workflow_steps.append(f"Fast planning mode skipped the Activity Evaluation Agent for {len(activities)} candidate(s).")
+    else:
+        evaluated_activities, activity_evaluation = evaluate_activities(
+            destination=destination,
+            activities=activities,
+            profile=profile,
+            budget=budget,
+            constraints={"avoid": profile.avoid, "duration_days": days},
+        )
+        if evaluated_activities:
+            activities = evaluated_activities
+        if hard_removed_activities:
+            activity_evaluation["removed"] = [
+                *_removed_activity_payload(hard_removed_activities),
+                *(activity_evaluation.get("removed") or []),
+            ]
+        workflow_steps.append(
+            f"Activity Evaluation Agent kept {len(activities)} candidate(s) and removed "
+            f"{len(activity_evaluation.get('removed', []))} weak match(es)."
+        )
+    # 6. Create a plan, validate it, and optimize if needed.
+    _report_progress(progress_callback, 0.70, "Erstelle Reiseplan")
     workflow_steps.append("Weather tool returned travel weather context.")
     constraints = {
         "avoid": profile.avoid,
@@ -237,8 +293,10 @@ def build_travel_plan(
     initial_itinerary = deepcopy(itinerary)
     initial_validation = deepcopy(validation)
     workflow_steps.append(f"Validation Agent found {len(validation.issues)} issue(s).")
+    _report_progress(progress_callback, 0.82, "Validiere und optimiere")
     optimized = False
-    for attempt in range(1, 4):
+    max_attempts = 1 if fast_mode else 3
+    for attempt in range(1, max_attempts + 1):
         if validation.ok:
             break
         previous_signature = _validation_signature(validation)
@@ -265,28 +323,51 @@ def build_travel_plan(
         workflow_steps.append("Soft interest coverage check covered all requested interests represented in the profile.")
 
     # 7. Run an Agents SDK quality review before the final explanation.
-    agentic_quality_review = run_agentic_quality_review(
-        itinerary=itinerary,
-        budget=budget,
-        profile=profile,
-        validation=validation,
-    )
-    if agentic_quality_review.get("enabled"):
-        workflow_steps.append("OpenAI Agents SDK Quality Review Agent assessed budget and validation quality.")
+    _report_progress(progress_callback, 0.90, "Finale Qualitaetspruefung")
+    if fast_mode:
+        agentic_quality_review = {
+            "enabled": False,
+            "summary": "Fast planning mode skipped the quality review.",
+        }
+        explanation = explain_travel_plan(
+            itinerary=itinerary,
+            profile=profile,
+            weather=weather,
+            activities=activities,
+            validation=validation,
+            optimized=optimized,
+            budget=budget,
+        )
+        workflow_steps.append("Fast planning mode skipped the OpenAI quality review.")
     else:
-        workflow_steps.append(agentic_quality_review.get("summary", "OpenAI Agents SDK Quality Review Agent skipped."))
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            quality_future = executor.submit(
+                run_agentic_quality_review,
+                itinerary=itinerary,
+                budget=budget,
+                profile=profile,
+                validation=validation,
+            )
+            explanation_future = executor.submit(
+                explain_travel_plan,
+                itinerary=itinerary,
+                profile=profile,
+                weather=weather,
+                activities=activities,
+                validation=validation,
+                optimized=optimized,
+                budget=budget,
+            )
+            agentic_quality_review = quality_future.result()
+            explanation = explanation_future.result()
+        if agentic_quality_review.get("enabled"):
+            workflow_steps.append("OpenAI Agents SDK Quality Review Agent assessed budget and validation quality.")
+        else:
+            workflow_steps.append(agentic_quality_review.get("summary", "OpenAI Agents SDK Quality Review Agent skipped."))
 
     # 8. Let GPT explain the final result for the UI.
-    explanation = explain_travel_plan(
-        itinerary=itinerary,
-        profile=profile,
-        weather=weather,
-        activities=activities,
-        validation=validation,
-        optimized=optimized,
-        budget=budget,
-    )
     workflow_steps.append("Explanation Agent generated the final AI explanation.")
+    _report_progress(progress_callback, 0.97, "Erzeuge Erklaerung")
     for record in openai_usage_records():
         tool_traces.append(
             trace_to_dict(
@@ -299,6 +380,7 @@ def build_travel_plan(
             )
         )
     cost_report = estimate_tool_cost_report(tool_traces)
+    _report_progress(progress_callback, 1.0, "Reiseplan fertig")
 
     return TravelPlanResult(
         profile=profile,
@@ -317,6 +399,7 @@ def build_travel_plan(
         agentic_quality_review=agentic_quality_review,
         agentic_tool_workflow=agentic_tool_workflow,
         cost_report=cost_report,
+        destination_decision=destination_decision,
     )
 
 
@@ -330,6 +413,15 @@ def _deduplicate_activities(activities: list[Activity]) -> list[Activity]:
         seen.add(key)
         unique.append(activity)
     return unique
+
+
+def _report_progress(progress_callback: Callable[[float, str], None] | None, progress: float, message: str) -> None:
+    if not progress_callback:
+        return
+    try:
+        progress_callback(max(0.0, min(progress, 1.0)), message)
+    except Exception:
+        pass
 
 
 def _profile_has_memory(profile: UserProfile) -> bool:
@@ -388,7 +480,7 @@ def _split_avoided_activities(activities: list[Activity], avoid: list[str]) -> t
     kept: list[Activity] = []
     removed: list[Activity] = []
     for activity in activities:
-        if _activity_conflicts_with_avoid(activity, avoid):
+        if activity_conflicts_with_avoid(activity, avoid):
             removed.append(activity)
         else:
             kept.append(activity)
@@ -441,7 +533,7 @@ def _enforce_hard_activity_constraints(itinerary: Itinerary, avoid: list[str]) -
         repaired: list[Activity] = []
         for activity in day.activities:
             key = activity.name.strip().lower()
-            if _activity_conflicts_with_avoid(activity, avoid):
+            if activity_conflicts_with_avoid(activity, avoid):
                 removed_avoid += 1
                 continue
             if key in used:

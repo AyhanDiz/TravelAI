@@ -6,7 +6,29 @@ from app.models.user_profile import UserProfile
 from app.services.budget_strategy import target_budget_range
 from app.services.interest_coverage import activity_matches_interest, coverage_for_activities, coverage_for_itinerary
 from app.services.itinerary_builder import build_rule_based_itinerary
-from app.tools.openai_runtime import demo_fallback_enabled, generate_json
+from app.tools.openai_runtime import call_function_json, demo_fallback_enabled
+
+
+PLANNING_FUNCTION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "days": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "day": {"type": "integer"},
+                    "activity_names": {"type": "array", "items": {"type": "string"}},
+                    "notes": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["day", "activity_names", "notes"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["days"],
+    "additionalProperties": False,
+}
 
 
 def create_initial_itinerary(destination: str, days: int, activities: list[Activity]) -> Itinerary:
@@ -43,7 +65,7 @@ def plan_itinerary(
         }
         for activity in activities
     ]
-    data = generate_json(
+    data = call_function_json(
         system_prompt=(
             "You are the Planning Agent for an adaptive travel planner. "
             "Return strict JSON with key days. days is a list of objects "
@@ -57,8 +79,7 @@ def plan_itinerary(
             "Do not create a bare-minimum "
             "plan when the budget is generous. Aim to use the target budget range with "
             "higher-quality matching activities, paid experiences, and explicit notes "
-            "about why the spend level is appropriate. "
-            "Write all user-facing notes in concise German."
+            "about why the spend level is appropriate."
         ),
         payload={
             "destination": destination,
@@ -76,6 +97,9 @@ def plan_itinerary(
             "activities": activity_payload,
         },
         model_env="OPENAI_PLANNING_MODEL",
+        function_name="build_itinerary_plan",
+        function_description="Build the day-by-day itinerary plan from the candidate activities.",
+        parameters=PLANNING_FUNCTION_SCHEMA,
     )
     return _itinerary_from_plan(destination, data, activities, days, profile.interests)
 

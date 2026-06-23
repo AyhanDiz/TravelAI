@@ -4,11 +4,39 @@ import re
 
 from app.models.travel_request import TravelRequest
 from app.services.interest_taxonomy import ALLOWED_INTERESTS, normalize_interests, taxonomy_payload
-from app.tools.openai_runtime import demo_fallback_enabled, generate_json
+from app.tools.openai_runtime import call_function_json, demo_fallback_enabled, fast_planning_enabled
 
 
 KNOWN_STYLES = ["relaxed", "adventure", "luxury", "budget", "balanced"]
-NULL_TERMS = {"none", "null", "unknown", "keine", "kein", "n/a", "-"}
+
+REQUEST_FUNCTION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "destination": {"type": "string"},
+        "destination_scope": {"type": "string", "enum": ["city", "country", "region", "open"]},
+        "needs_destination_recommendation": {"type": "boolean"},
+        "destination_reasoning": {"type": "string"},
+        "duration_days": {"type": "integer", "minimum": 1, "maximum": 14},
+        "budget": {"type": "number"},
+        "interests": {"type": "array", "items": {"type": "string"}},
+        "must_have": {"type": "array", "items": {"type": "string"}},
+        "avoid": {"type": "array", "items": {"type": "string"}},
+        "travel_style": {"type": "string", "enum": KNOWN_STYLES},
+    },
+    "required": [
+        "destination",
+        "destination_scope",
+        "needs_destination_recommendation",
+        "destination_reasoning",
+        "duration_days",
+        "budget",
+        "interests",
+        "must_have",
+        "avoid",
+        "travel_style",
+    ],
+    "additionalProperties": False,
+}
 
 
 def parse_travel_request(text: str, fallback: TravelRequest) -> TravelRequest:
@@ -16,12 +44,13 @@ def parse_travel_request(text: str, fallback: TravelRequest) -> TravelRequest:
     if not text.strip():
         return fallback
 
-    if not demo_fallback_enabled():
-        data = generate_json(
+    if not demo_fallback_enabled() and not fast_planning_enabled():
+        data = call_function_json(
             system_prompt=(
                 "Extract a travel request as strict JSON. "
                 "Use keys: destination, destination_scope, needs_destination_recommendation, "
                 "destination_reasoning, duration_days, budget, interests, avoid, travel_style. "
+                "destination_reasoning should capture optional target atmosphere or dream-destination descriptions. "
                 "interests must use only the provided allowed_interests categories. "
                 "Use interest_descriptions to semantically map concrete user wishes to broad categories. "
                 "destination_scope must be one of city, country, region, open. "
@@ -55,6 +84,7 @@ def parse_travel_request(text: str, fallback: TravelRequest) -> TravelRequest:
                     "destination": fallback.destination,
                     "destination_scope": fallback.destination_scope,
                     "needs_destination_recommendation": fallback.needs_destination_recommendation,
+                    "destination_reasoning": fallback.destination_reasoning,
                     "duration_days": fallback.duration_days,
                     "budget": fallback.budget,
                     "interests": fallback.interests,
@@ -63,6 +93,9 @@ def parse_travel_request(text: str, fallback: TravelRequest) -> TravelRequest:
                 },
             },
             model_env="OPENAI_REQUEST_MODEL",
+            function_name="extract_travel_request",
+            function_description="Extract a structured travel request from natural language text.",
+            parameters=REQUEST_FUNCTION_SCHEMA,
         )
         destination = data.get("destination") or _parse_destination(text) or fallback.destination
         scope = str(data.get("destination_scope") or _infer_destination_scope(destination, text, fallback)).lower()
@@ -88,13 +121,13 @@ def parse_travel_request(text: str, fallback: TravelRequest) -> TravelRequest:
             destination=destination,
             destination_scope=scope if scope in {"city", "country", "region", "open"} else "city",
             needs_destination_recommendation=needs_recommendation,
-            destination_reasoning=str(data.get("destination_reasoning") or "").strip(),
+            destination_reasoning=str(data.get("destination_reasoning") or fallback.destination_reasoning or "").strip(),
             duration_days=int(data.get("duration_days") or fallback.duration_days),
             budget=float(data.get("budget") or fallback.budget),
             interests=interests,
-            must_have=[],
+            must_have=_merge_unique(_as_list(data.get("must_have"))),
             avoid=avoid,
-            travel_style=_clean_travel_style(text, data.get("travel_style"), fallback.travel_style),
+            travel_style=_parse_style(text) or data.get("travel_style") or fallback.travel_style,
         )
 
     avoid = _parse_avoid(text) or fallback.avoid
@@ -104,6 +137,7 @@ def parse_travel_request(text: str, fallback: TravelRequest) -> TravelRequest:
         destination=destination,
         destination_scope=scope,
         needs_destination_recommendation=_asks_for_destination_recommendation(text),
+        destination_reasoning=fallback.destination_reasoning,
         duration_days=_parse_days(text) or fallback.duration_days,
         budget=_parse_budget(text) or fallback.budget,
         interests=_remove_avoided_interests(
@@ -117,7 +151,7 @@ def parse_travel_request(text: str, fallback: TravelRequest) -> TravelRequest:
         ),
         must_have=[],
         avoid=avoid,
-        travel_style=_clean_travel_style(text, None, fallback.travel_style),
+        travel_style=_parse_style(text) or fallback.travel_style,
     )
 
 
@@ -499,50 +533,28 @@ def _merge_unique(*groups: list[str]) -> list[str]:
     for group in groups:
         for value in group:
             cleaned = str(value).strip().lower()
-            if not cleaned or cleaned in NULL_TERMS or cleaned in seen:
+            if not cleaned or cleaned in seen:
                 continue
             seen.add(cleaned)
             result.append(cleaned)
     return result
 
 
-def _clean_travel_style(text: str, model_value, fallback: str) -> str:
-    parsed = _parse_style(text)
-    if parsed:
-        return parsed
-    value = str(model_value or "").strip().lower()
-    if value not in KNOWN_STYLES:
-        return fallback
-    if value == "budget" and not _has_budget_style_intent(text):
-        return fallback
-    return value
+def _as_list(value) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return [str(item) for item in value if str(item).strip()]
+    if isinstance(value, str):
+        return [value] if value.strip() else []
+    return [str(value)]
 
 
 def _parse_style(text: str) -> str | None:
     lower = text.lower()
     if "nicht stressig" in lower or "keinen stressigen" in lower:
         return "relaxed"
-    if _has_budget_style_intent(text):
-        return "budget"
     for style in KNOWN_STYLES:
-        if style != "budget" and style in lower:
+        if style in lower:
             return style
     return None
-
-
-def _has_budget_style_intent(text: str) -> bool:
-    lower = text.lower()
-    return any(
-        phrase in lower
-        for phrase in [
-            "budget travel",
-            "budget trip",
-            "low budget",
-            "cheap trip",
-            "guenstig",
-            "günstig",
-            "preiswert",
-            "sparsam",
-            "billig reisen",
-        ]
-    )

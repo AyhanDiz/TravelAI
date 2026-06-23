@@ -3,7 +3,7 @@ from __future__ import annotations
 from app.models.preference_source import PreferenceSource
 from app.models.user_profile import UserProfile
 from app.services.interest_taxonomy import normalize_interests, taxonomy_payload
-from app.tools.openai_runtime import demo_fallback_enabled, generate_json
+from app.tools.openai_runtime import call_function_json, demo_fallback_enabled
 
 
 INTEREST_KEYWORDS = {
@@ -36,7 +36,19 @@ NON_INTEREST_TERMS = {
     "medium budget",
     "high budget",
 }
-NULL_TERMS = {"none", "unknown", "null", "n/a", "-", "keine", "kein"}
+
+PREFERENCE_FUNCTION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "interests": {"type": "array", "items": {"type": "string"}},
+        "budget_preference": {"type": "string"},
+        "travel_style": {"type": "string"},
+        "avoid": {"type": "array", "items": {"type": "string"}},
+        "source_notes": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["interests", "budget_preference", "travel_style", "avoid", "source_notes"],
+    "additionalProperties": False,
+}
 
 
 def extract_preferences(
@@ -63,7 +75,7 @@ def extract_preferences(
             for source in preference_sources
         ],
     }
-    data = generate_json(
+    data = call_function_json(
         system_prompt=(
             "You are the Preference Agent for an adaptive travel planner. "
             "Analyze chat exports, personal notes, travel ratings, feedback, "
@@ -78,6 +90,9 @@ def extract_preferences(
         ),
         payload={**payload, **taxonomy_payload()},
         model_env="OPENAI_PREFERENCE_MODEL",
+        function_name="extract_preferences_profile",
+        function_description="Extract a structured preference profile from user preference sources.",
+        parameters=PREFERENCE_FUNCTION_SCHEMA,
     )
     structured_email_interests = _structured_email_interests(preference_sources)
     if structured_email_interests:
@@ -86,10 +101,10 @@ def extract_preferences(
         interests = _clean_interests(data.get("interests", manual_interests))
     return UserProfile(
         interests=interests,
-        budget_preference=_clean_choice(data.get("budget_preference"), {"low", "medium", "high"}, budget_preference),
-        travel_style=_clean_choice(data.get("travel_style"), {"balanced", "relaxed", "adventure", "luxury", "budget"}, travel_style),
-        avoid=_clean_plain_values(data.get("avoid")),
-        source_notes=_clean_plain_values(data.get("source_notes")) or ["Preferences extracted from user memory and current inputs."],
+        budget_preference=data.get("budget_preference", budget_preference),
+        travel_style=data.get("travel_style", travel_style),
+        avoid=_as_list(data.get("avoid")),
+        source_notes=_as_list(data.get("source_notes")) or ["Preferences extracted from user memory and current inputs."],
         uploaded_sources=[],
     )
 
@@ -191,20 +206,3 @@ def _as_list(value) -> list[str]:
     if isinstance(value, str):
         return [value] if value.strip() else []
     return [str(value)]
-
-
-def _clean_plain_values(value) -> list[str]:
-    result: list[str] = []
-    seen: set[str] = set()
-    for item in _as_list(value):
-        normalized = " ".join(str(item).strip().lower().split())
-        if not normalized or normalized in NULL_TERMS or normalized in seen:
-            continue
-        seen.add(normalized)
-        result.append(normalized)
-    return result
-
-
-def _clean_choice(value, allowed: set[str], fallback: str) -> str:
-    normalized = str(value or "").strip().lower()
-    return normalized if normalized in allowed else fallback

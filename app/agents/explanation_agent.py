@@ -4,7 +4,29 @@ from app.models.activity import Activity
 from app.models.itinerary import Itinerary, ValidationResult
 from app.models.user_profile import UserProfile
 from app.services.budget_strategy import budget_utilization, target_budget_range
-from app.tools.openai_runtime import demo_fallback_enabled, generate_json
+from app.tools.openai_runtime import call_function_json, demo_fallback_enabled
+
+
+EXPLANATION_FUNCTION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "summary": {"type": "string"},
+        "preference_reasoning": {"type": "array", "items": {"type": "string"}},
+        "data_sources": {"type": "array", "items": {"type": "string"}},
+        "validation_result": {"type": "string"},
+        "optimization_result": {"type": "string"},
+        "caveats": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": [
+        "summary",
+        "preference_reasoning",
+        "data_sources",
+        "validation_result",
+        "optimization_result",
+        "caveats",
+    ],
+    "additionalProperties": False,
+}
 
 
 def explain_travel_plan(
@@ -21,7 +43,7 @@ def explain_travel_plan(
         return _demo_explanation(itinerary, profile, weather, activities, validation, optimized, budget)
 
     budget_quality = _budget_quality_payload(itinerary, profile, budget)
-    data = generate_json(
+    data = call_function_json(
         system_prompt=(
             "You are the Explanation Agent for an adaptive AI travel planner. "
             "Explain the final itinerary in concise German. Return strict JSON with keys: "
@@ -52,6 +74,9 @@ def explain_travel_plan(
             "optimized": optimized,
         },
         model_env="OPENAI_EXPLANATION_MODEL",
+        function_name="explain_travel_plan",
+        function_description="Explain why the final itinerary fits the user and data context.",
+        parameters=EXPLANATION_FUNCTION_SCHEMA,
     )
     return {
         "summary": data.get("summary", ""),

@@ -75,6 +75,14 @@ def gmail_user_connected(user_id: str) -> bool:
     return gmail_token_path(user_id).exists()
 
 
+def disconnect_gmail_user(user_id: str) -> bool:
+    token_path = gmail_token_path(user_id)
+    if not token_path.exists():
+        return False
+    token_path.unlink()
+    return True
+
+
 def save_gmail_credentials_file(uploaded_bytes: bytes) -> Path:
     return save_gmail_credentials(uploaded_bytes)
 

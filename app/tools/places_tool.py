@@ -4,12 +4,14 @@ import math
 import os
 import re
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Callable
 
 import requests
 
 from app.models.activity import Activity
 from app.services.destination_normalizer import normalize_destination
-from app.tools.openai_runtime import demo_fallback_enabled, generate_json
+from app.tools.openai_runtime import demo_fallback_enabled, fast_planning_enabled, generate_json
 
 
 GOOGLE_PLACES_URL = "https://places.googleapis.com/v1/places:searchText"
@@ -108,33 +110,43 @@ def search_places_with_metadata(
     interests: list[str],
     limit: int = 20,
     avoid: list[str] | None = None,
+    progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> tuple[list[Activity], dict]:
     """
     Search real activities with Google Places.
-
-    This is the only active activity API now. There is no Geoapify fallback and
-    no local demo fallback. If Google returns nothing, the app receives an empty
-    list and the issue becomes visible instead of hidden.
     """
     api_key = os.getenv("GOOGLE_PLACES_API_KEY")
     if not api_key:
-        raise ValueError("GOOGLE_PLACES_API_KEY fehlt in der .env-Datei.")
+        raise ValueError(
+            "GOOGLE_PLACES_API_KEY fehlt in der .env-Datei. "
+            "Die Reiseplanung erfordert Google Places und kann ohne diesen Key keine Orte ermitteln."
+        )
 
     destination = normalize_destination(destination)
     avoid = avoid or []
     activities: list[Activity] = []
     queries = _queries_for_interests(destination, interests, avoid=avoid)
-    per_query_limit = max(5, min(20, math.ceil(limit / max(1, len(queries))) + 4))
+    per_query_limit = max(4, min(16, math.ceil(limit / max(1, len(queries))) + 2))
     cache_hits = 0
 
-    for interest, query in queries:
-        if _cache_path(query, per_query_limit).exists():
-            cache_hits += 1
-        places = _cached_google_text_search(api_key, query, per_query_limit)
-        for place in places:
-            activity = _place_to_activity(place, interest)
-            if activity and _activity_matches_destination(activity, destination):
-                activities.append(activity)
+    if queries:
+        worker_count = min(3 if fast_planning_enabled() else 4, len(queries))
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = [
+                executor.submit(_search_query_to_activities, api_key, destination, interest, query, per_query_limit)
+                for interest, query in queries
+            ]
+            completed = 0
+            for future in as_completed(futures):
+                query_activities, query_cache_hits = future.result()
+                cache_hits += query_cache_hits
+                activities.extend(query_activities)
+                completed += 1
+                if progress_callback:
+                    try:
+                        progress_callback(completed, len(queries), f"Google Places: Suche {completed}/{len(queries)} abgeschlossen")
+                    except Exception:
+                        pass
 
     activities = _deduplicate(activities)
     activities = _filter_low_quality(activities)
@@ -162,12 +174,35 @@ def _queries_for_interests(
     avoid: list[str] | None = None,
 ) -> list[tuple[str, str]]:
     destination = normalize_destination(destination)
+    if fast_planning_enabled():
+        return _merge_queries(
+            _priority_template_queries(destination, interests, avoid or []),
+            _template_queries_for_interests(destination, interests[:4]),
+            max_count=4,
+        )
     priority_queries = _priority_template_queries(destination, interests, avoid or [])
     ai_queries = _ai_queries_for_interests(destination, interests, avoid or [])
     if ai_queries:
-        return _merge_queries(priority_queries, ai_queries, max_count=8)
+        return _merge_queries(priority_queries, ai_queries, max_count=6)
 
-    return _merge_queries(priority_queries, _template_queries_for_interests(destination, interests), max_count=8)
+    return _merge_queries(priority_queries, _template_queries_for_interests(destination, interests), max_count=6)
+
+
+def _search_query_to_activities(
+    api_key: str,
+    destination: str,
+    interest: str,
+    query: str,
+    limit: int,
+) -> tuple[list[Activity], int]:
+    cache_hits = 1 if _cache_path(query, limit).exists() else 0
+    places = _cached_google_text_search(api_key, query, limit)
+    activities: list[Activity] = []
+    for place in places:
+        activity = _place_to_activity(place, interest)
+        if activity and _activity_matches_destination(activity, destination):
+            activities.append(activity)
+    return activities, cache_hits
 
 
 def _ai_queries_for_interests(
@@ -335,6 +370,8 @@ def _google_text_search(api_key: str, query: str, limit: int) -> list[dict]:
             "places.formattedAddress,"
             "places.rating,"
             "places.userRatingCount,"
+            "places.priceLevel,"
+            "places.priceRange,"
             "places.types,"
             "places.primaryType,"
             "places.location,"
@@ -362,13 +399,15 @@ def _place_to_activity(place: dict, requested_interest: str) -> Activity | None:
     types = _place_types(place)
     category = _normalize_category(types, requested_interest, name)
     location = place.get("location") or {}
+    duration_hours, duration_note = _estimate_duration(place, category, requested_interest, types)
 
     return Activity(
         name=name,
         category=category,
         description=_build_description(place, category, requested_interest),
-        cost=_estimate_cost(category),
-        duration_hours=_estimate_duration(category),
+        cost=_estimate_cost(place, category),
+        duration_hours=duration_hours,
+        duration_note=duration_note,
         indoor=_estimate_indoor(category, types),
         latitude=location.get("latitude"),
         longitude=location.get("longitude"),
@@ -404,6 +443,60 @@ def _build_description(place: dict, category: str, requested_interest: str) -> s
         f"Google Maps: {maps_url}" if maps_url else "",
     ]
     return " | ".join(part for part in parts if part)
+
+
+def _estimate_cost(place: dict, category: str) -> float:
+    price_range = place.get("priceRange") or {}
+    if isinstance(price_range, dict):
+        start_price = _optional_float(
+            price_range.get("startPrice")
+            or price_range.get("start_price")
+            or price_range.get("minPrice")
+            or price_range.get("minimum")
+        )
+        end_price = _optional_float(
+            price_range.get("endPrice")
+            or price_range.get("end_price")
+            or price_range.get("maxPrice")
+            or price_range.get("maximum")
+        )
+        if start_price is not None and end_price is not None:
+            midpoint = (start_price + end_price) / 2.0
+            if midpoint > 0:
+                return round(midpoint, 2)
+        if start_price is not None and start_price > 0:
+            return round(start_price, 2)
+        if end_price is not None and end_price > 0:
+            return round(end_price, 2)
+
+    price_level = str(place.get("priceLevel") or "").strip().upper()
+    if price_level:
+        mapped = {
+            "PRICE_LEVEL_FREE": 0.0,
+            "FREE": 0.0,
+            "PRICE_LEVEL_INEXPENSIVE": 12.0,
+            "INEXPENSIVE": 12.0,
+            "PRICE_LEVEL_MODERATE": 28.0,
+            "MODERATE": 28.0,
+            "PRICE_LEVEL_EXPENSIVE": 55.0,
+            "EXPENSIVE": 55.0,
+            "PRICE_LEVEL_VERY_EXPENSIVE": 95.0,
+            "VERY_EXPENSIVE": 95.0,
+        }.get(price_level)
+        if mapped is not None:
+            return _adjust_cost_for_category(mapped, category)
+
+    return _fallback_cost(category)
+
+
+def _adjust_cost_for_category(base_cost: float, category: str) -> float:
+    if category == "nature":
+        return min(base_cost, 5.0)
+    if category in {"culture", "history", "architecture", "photography"}:
+        return min(base_cost, max(10.0, base_cost))
+    if category in {"food", "street_food", "nightlife", "shopping", "sport", "gaming", "anime", "technology", "local spots"}:
+        return base_cost
+    return base_cost
 
 
 def _normalize_category(types: list[str], requested_interest: str, name: str) -> str:
@@ -462,6 +555,56 @@ def _normalize_category(types: list[str], requested_interest: str, name: str) ->
     return "place"
 
 
+def _estimate_duration(place: dict, category: str, requested_interest: str, types: list[str]) -> tuple[float, str]:
+    joined = " ".join(types).lower()
+    name_lower = str((place.get("displayName") or {}).get("text") or "").lower()
+    rating = _optional_float(place.get("rating")) or 0.0
+    reviews = _optional_int(place.get("userRatingCount")) or 0
+
+    if category in {"food", "street_food"}:
+        if any(term in joined or term in name_lower for term in ["cafe", "bakery", "coffee"]):
+            base = 1.0
+            note = "ca. 15-20 Min. bestellen/ankommen, 30-45 Min. essen/trinken, kurzer Puffer"
+        elif any(term in joined or term in name_lower for term in ["fast", "takeout", "quick", "snack"]):
+            base = 0.75
+            note = "kurze Bestellung, 20-30 Min. essen, wenig Verweilzeit"
+        else:
+            base = 1.5
+            note = "ca. 20-30 Min. warten/Bestellung, 45-60 Min. essen, kurzer Puffer"
+        if rating >= 4.5 and reviews >= 200:
+            base += 0.25
+            note += "; höherer Besucherandrang moeglich"
+        return round(base, 2), note
+
+    if category == "nightlife":
+        return 2.75, "Abendstart, Aufenthalt, Drinks/Musik, Puffer für Wartezeit"
+    if category in {"culture", "history"}:
+        if any(term in joined or term in name_lower for term in ["museum", "gallery", "exhibition"]):
+            return 2.5, "Einlass, Rundgang und kurze Pausen eingeplant"
+        return 1.75, "Kurzer Rundgang plus Zeit für Fotos und Orientierung"
+    if category == "architecture":
+        return 2.0, "Rundgang mit Fotos, kurzer Orientierungs- und Gehzeitpuffer"
+    if category == "photography":
+        return 1.25, "Anreise, Fotostop und kurze Pufferzeit"
+    if category == "shopping":
+        return 2.0, "Bummeln, Anprobieren, Kassenpuffer"
+    if category == "sport":
+        return 2.25, "Anreise, Eventdauer und kurzer Vor- bzw. Nachlauf"
+    if category == "gaming":
+        return 1.75, "Einchecken, Spielen, kurzer Aufenthalts- und Pausenpuffer"
+    if category == "anime":
+        return 1.5, "Browsing, kurze Wartezeit und Kauf-/Fotopuffer"
+    if category == "technology":
+        return 1.5, "Anschauen, Vergleichen und kurzer Puffer"
+    if category == "local spots":
+        return 1.5, "Kurzer lokaler Rundgang mit wenig Vorlauf"
+    if category == "nature":
+        return 1.75, "Spaziergang, Fotostop und kurzer Rückwegpuffer"
+    if category == "place":
+        return 1.5, "Allgemeiner Besuchspuffer"
+    return 1.5, "Allgemeiner Besuchspuffer"
+
+
 def _is_sport_interest(requested_interest: str, name: str, joined_types: str) -> bool:
     interest = requested_interest.lower()
     sport_markers = [
@@ -507,7 +650,7 @@ def _types_are_reasonable_for_interest(joined_types: str, requested_interest: st
     return False
 
 
-def _estimate_cost(category: str) -> float:
+def _fallback_cost(category: str) -> float:
     if category in {"food", "street_food"}:
         return 25.0
     if category in {"culture", "history", "architecture", "photography"}:
@@ -525,18 +668,22 @@ def _estimate_cost(category: str) -> float:
     return 10.0
 
 
-def _estimate_duration(category: str) -> float:
-    if category in {"culture", "history", "architecture", "photography"}:
-        return 2.0
-    if category in {"food", "street_food"}:
-        return 1.5
-    if category == "nature":
-        return 1.5
-    if category == "nightlife":
-        return 2.5
-    if category in {"shopping", "sport", "gaming", "anime", "technology", "local spots"}:
-        return 2.0
-    return 1.5
+def _optional_float(value) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _optional_int(value) -> int | None:
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _estimate_indoor(category: str, types: list[str]) -> bool:
@@ -742,3 +889,52 @@ def _diversify(activities: list[Activity], limit: int) -> list[Activity]:
 def _cache_path(query: str, limit: int) -> Path:
     safe_query = re.sub(r"[^a-z0-9]+", "_", query.lower()).strip("_")
     return CACHE_DIR / f"{safe_query}_{limit}.json"
+
+def _estimate_duration(place: dict, category: str, requested_interest: str, types: list[str]) -> tuple[float, str]:
+    joined = " ".join(types).lower()
+    name_lower = str((place.get("displayName") or {}).get("text") or "").lower()
+    rating = _optional_float(place.get("rating")) or 0.0
+    reviews = _optional_int(place.get("userRatingCount")) or 0
+
+    if category in {"food", "street_food"}:
+        if any(term in joined or term in name_lower for term in ["cafe", "bakery", "coffee"]):
+            base = 1.0
+            note = "15-20 Min. ankommen, 30-45 Min. essen oder trinken, kurzer Puffer"
+        elif any(term in joined or term in name_lower for term in ["fast", "takeout", "quick", "snack"]):
+            base = 0.75
+            note = "kurze Bestellung, 20-30 Min. essen, wenig Verweilzeit"
+        else:
+            base = 1.5
+            note = "20-30 Min. warten oder bestellen, 45-60 Min. essen, kurzer Puffer"
+        if rating >= 4.5 and reviews >= 200:
+            base += 0.25
+            note += "; hoeherer Besucherandrang moeglich"
+        return round(base, 2), note
+
+    if category == "nightlife":
+        return 2.75, "Abendstart, Aufenthalt, Drinks oder Musik, Puffer fuer Wartezeit"
+    if category in {"culture", "history"}:
+        if any(term in joined or term in name_lower for term in ["museum", "gallery", "exhibition"]):
+            return 2.5, "Einlass, Rundgang und kurze Pausen eingeplant"
+        return 1.75, "Kurzer Rundgang plus Zeit fuer Fotos und Orientierung"
+    if category == "architecture":
+        return 2.0, "Rundgang mit Fotos, kurzer Orientierungs- und Gehzeitpuffer"
+    if category == "photography":
+        return 1.25, "Anreise, Fotostop und kurze Pufferzeit"
+    if category == "shopping":
+        return 2.0, "Bummeln, Anprobieren, Kassenpuffer"
+    if category == "sport":
+        return 2.25, "Anreise, Eventdauer und kurzer Vor- bzw. Nachlauf"
+    if category == "gaming":
+        return 1.75, "Einchecken, Spielen, kurzer Aufenthalts- und Pausenpuffer"
+    if category == "anime":
+        return 1.5, "Browsing, kurze Wartezeit und Kauf-/Fotopuffer"
+    if category == "technology":
+        return 1.5, "Anschauen, Vergleichen und kurzer Puffer"
+    if category == "local spots":
+        return 1.5, "Kurzer lokaler Rundgang mit wenig Vorlauf"
+    if category == "nature":
+        return 1.75, "Spaziergang, Fotostop und kurzer Rueckwegpuffer"
+    if category == "place":
+        return 1.5, "Allgemeiner Besuchspuffer"
+    return 1.5, "Allgemeiner Besuchspuffer"

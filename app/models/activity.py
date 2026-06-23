@@ -10,6 +10,7 @@ class Activity:
     description: str = ""
     cost: float = 0.0
     duration_hours: float = 1.5
+    duration_note: str = ""
     indoor: bool = False
     latitude: float | None = None
     longitude: float | None = None

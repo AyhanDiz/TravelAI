@@ -1,8 +1,8 @@
 # Adaptive AI Travel Agent - Code Overview
 
-This file explains the current codebase in simple terms.
+This file explains the current prototype in simple terms.
 
-## Entry Points
+## Main Workflow
 
 The app starts in:
 
@@ -12,8 +12,9 @@ Streamlit collects:
 
 - free travel request
 - user id
+- manual interests
 - uploaded notes or ratings
-- optional Gmail newsletter signals
+- optional emails via IMAP
 - optional feedback
 
 Then it calls:
@@ -30,60 +31,46 @@ File:
 
 Purpose:
 
-The request agent turns free text into structured data.
+GPT turns free text into structured data.
 
 Example:
 
 ```json
 {
   "destination": "Hamburg",
-  "destination_scope": "city",
-  "needs_destination_recommendation": false,
   "duration_days": 4,
   "budget": 700,
   "interests": ["culture", "local spots"],
-  "must_have": [],
   "avoid": ["food", "restaurants", "cafes"],
   "travel_style": "relaxed"
 }
 ```
 
-## Step 2: Destination Resolution
-
-File:
-
-`app/agents/destination_agent.py`
-
-Purpose:
-
-If the user asks for a broad destination recommendation instead of a specific
-city, the destination agent chooses a concrete destination. After that,
-`app/services/destination_normalizer.py` normalizes common names such as
-`Wien` to `Vienna` and `Rom` to `Rome`.
-
-## Step 3: User Memory
+## Step 2: User Memory
 
 Files:
 
 `app/rag/user_memory.py`
 `app/rag/preference_documents.py`
 `app/rag/memory_retrieval.py`
-`app/tools/gmail_tool.py`
+`app/tools/email_tool.py`
 
 Purpose:
 
 - save the user profile as an embedded ChromaDB profile snapshot
 - save uploaded texts as embedded ChromaDB memory chunks
-- fetch optional Gmail newsletter signals via local OAuth
+- fetch optional emails from an IMAP mailbox
 - split uploaded texts into chunks
-- create OpenAI embeddings
+- create embeddings
 - store chunks in ChromaDB
 - retrieve relevant memories for the current trip
 
-This is the active RAG part of the project. It requires `OPENAI_API_KEY` for
-embeddings.
+This is the real RAG part of the project.
 
-## Step 4: Preference Agent
+Legacy JSON/JSONL memory files may still exist under `data/`, but the active
+workflow now reads and writes user memory through ChromaDB.
+
+## Step 3: Preference Agent
 
 File:
 
@@ -91,10 +78,10 @@ File:
 
 Purpose:
 
-The preference agent reads manual interests, uploads, feedback, Gmail signals
-and retrieved memory chunks. It creates an updated `UserProfile`.
+GPT reads manual interests, uploads, feedback, and retrieved memory chunks.
+It creates an updated user profile.
 
-## Step 5: Places API
+## Step 4: Places API
 
 File:
 
@@ -102,27 +89,45 @@ File:
 
 Purpose:
 
-Google Places Text Search returns real place data. The code converts Google
-place objects into the internal `Activity` model, filters weak results,
-deduplicates candidates, estimates cost and duration, and checks that addresses
-match the requested destination.
+Google Places returns real place data.
+The code converts Google place objects into our simple `Activity` model.
 
 Important:
 
-There is no active local activity fallback for planning. If Google Places is not
-configured or returns no useful candidates, the issue should remain visible.
+Google Places does not return perfect travel plans. It returns raw places.
+We still need filtering, ranking, and AI evaluation.
 
-## Step 6: Tool Workflow Agent
+## Step 5: Activity Ranking
 
 File:
 
-`app/agents/agentic_tool_agent.py`
+`app/services/activity_ranker.py`
 
 Purpose:
 
-The OpenAI Agents SDK tool workflow checks whether the candidate pool covers the
-requested interests and whether the budget strategy looks reasonable. If the SDK
-or OpenAI mode is unavailable, the code returns deterministic fallback guidance.
+Simple Python rules:
+
+- normalize Google Places categories
+- estimate cost
+- estimate duration
+- score activities
+- reduce too many activities from the same category
+
+## Step 6: No Local Activity Fallback
+
+File:
+
+`app/rag/retrieval.py`
+
+Purpose:
+
+This file only exists as a compatibility stub for older imports.
+
+Important:
+
+The app no longer uses local demo activities for planning.
+Real activities come from Google Places.
+Real ChromaDB RAG is in `memory_retrieval.py` and is used for user memory.
 
 ## Step 7: Activity Evaluation Agent
 
@@ -132,8 +137,7 @@ File:
 
 Purpose:
 
-The activity evaluation agent checks if candidate activities really fit the
-user. It can remove weak matches while preserving minimum interest coverage.
+GPT checks if candidate activities really fit the user.
 
 Example:
 
@@ -148,9 +152,8 @@ File:
 
 Purpose:
 
-WeatherAPI returns forecast data. Without `WEATHER_API_KEY`, the tool returns a
-fallback forecast so the workflow can still run. The planner and validator use
-rain chance and temperature.
+WeatherAPI returns forecast data.
+The app uses rain chance and temperature for validation and planning.
 
 ## Step 9: Planning Agent
 
@@ -160,17 +163,14 @@ File:
 
 Purpose:
 
-The planning agent creates the first itinerary from:
+GPT creates the first itinerary from:
 
 - destination
 - days
-- budget and target budget range
+- budget
 - activities
 - weather
 - user profile
-- avoid constraints
-
-In demo mode it uses `app/services/itinerary_builder.py` instead of an LLM.
 
 ## Step 10: Validation and Optimization
 
@@ -178,57 +178,49 @@ Files:
 
 `app/services/itinerary_validator.py`
 `app/services/itinerary_optimizer.py`
-`app/tools/validation_tool.py`
-`app/tools/optimization_tool.py`
 
 Purpose:
 
 Python checks hard constraints:
 
 - budget exceeded
-- budget underused
-- empty day
 - outdoor activity on rainy day
 - too many activities for relaxed travel style
 - activity conflicts with avoid preferences
-- duplicate activities
-- activity appears outside the destination
 
-Then the optimizer tries to fix problems with available alternatives and budget
-upgrades.
+Then the optimizer tries to fix problems.
 
-## Step 11: Quality Review and Explanation
+Why Python rules?
 
-Files:
+Hard constraints should be deterministic and easy to explain.
+GPT can explain and plan, but Python should enforce clear rules.
 
-`app/agents/agentic_quality_agent.py`
+## Step 11: Explanation Agent
+
+File:
+
 `app/agents/explanation_agent.py`
 
 Purpose:
 
-The quality review agent assesses budget and validation quality. The explanation
-agent explains why the final plan fits the user and which data sources were
-used.
+GPT explains why the final plan fits the user and which data sources were used.
 
-## Step 12: Tool Server
+## What Will Be Replaced Later
 
-File:
+Current prototype:
 
-`app/tool_server.py`
+- Python modules named agents
+- direct function calls in `orchestrator.py`
+- Google Places for real activities
+- ChromaDB RAG for user memory
 
-Purpose:
+Later final architecture:
 
-The optional FastAPI server exposes internal tools over HTTP:
+- OpenAI SDK function calling
+- real function tools
+- agents choose tools automatically
+- better activity quality filtering
+- routing API
+- stronger ChromaDB memory retrieval
 
-- `GET /health`
-- `GET /tools/memory/profile/{user_id}`
-- `POST /tools/places/search`
-- `POST /tools/weather`
-- `POST /tools/memory/retrieve`
-- `POST /tools/itinerary/validate`
-- `POST /tools/itinerary/optimize`
-- `POST /tools/budget/strategy`
-- `POST /tools/cost/estimate`
-
-Without `TRAVEL_TOOL_SERVER_URL`, the app uses the same Python tool logic
-directly in process.
+The core logic is already separated so these parts can be replaced step by step.

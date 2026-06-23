@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import json
 import os
-import re
 from pathlib import Path
+from functools import lru_cache
+from typing import Any
 
-import requests
 from dotenv import load_dotenv
 from openai import OpenAI
 
@@ -24,18 +24,22 @@ class MissingLocalAIError(RuntimeError):
 
 
 def ai_provider() -> str:
-    return os.getenv("AI_PROVIDER", "demo").lower()
+    return "openai"
 
 
 def demo_fallback_enabled() -> bool:
-    return ai_provider() == "demo" or os.getenv("OPENAI_ALLOW_DEMO_FALLBACK", "false").lower() == "true"
+    return False
 
 
+def fast_planning_enabled() -> bool:
+    return os.getenv("TRAVEL_FAST_PLANNING", "false").lower() == "true"
+
+
+@lru_cache(maxsize=1)
 def get_openai_client() -> OpenAI:
     if not os.getenv("OPENAI_API_KEY"):
         raise MissingOpenAIKeyError(
-            "OPENAI_API_KEY is required when AI_PROVIDER=openai. "
-            "Use AI_PROVIDER=demo for free fallback mode or AI_PROVIDER=ollama for a local free model."
+            "OPENAI_API_KEY is required."
         )
     return OpenAI()
 
@@ -53,15 +57,163 @@ def openai_usage_records() -> list[dict]:
 
 
 def generate_json(system_prompt: str, payload: dict, model_env: str) -> dict:
-    provider = ai_provider()
-    if provider == "demo":
-        raise MissingLocalAIError("Demo provider does not generate LLM JSON.")
-    if provider == "ollama":
-        return _generate_ollama_json(system_prompt, payload)
-    if provider == "openai":
-        return _generate_openai_json(system_prompt, payload, model_env)
+    return _generate_openai_json(system_prompt, payload, model_env)
 
-    raise MissingLocalAIError(f"Unknown AI_PROVIDER={provider}. Use demo, ollama, or openai.")
+
+def call_function_json(
+    system_prompt: str,
+    payload: dict,
+    model_env: str,
+    function_name: str,
+    function_description: str,
+    parameters: dict,
+) -> dict:
+    """Use OpenAI function calling to return a single structured JSON object."""
+    client = get_openai_client()
+    model = openai_model(model_env)
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                f"{system_prompt}\n\n"
+                "You must respond by calling the provided function exactly once. "
+                "Do not include markdown, explanations, or extra text."
+            ),
+        },
+        {
+            "role": "user",
+            "content": f"Input JSON:\n{json.dumps(payload, ensure_ascii=True)}",
+        },
+    ]
+    response = client.chat.completions.create(
+        model=model,
+        messages=messages,
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": function_name,
+                    "description": function_description,
+                    "parameters": parameters,
+                },
+            }
+        ],
+        tool_choice={"type": "function", "function": {"name": function_name}},
+    )
+    _record_openai_usage(model_env, model, response)
+    message = response.choices[0].message
+    tool_calls = getattr(message, "tool_calls", None) or []
+    if tool_calls:
+        arguments = tool_calls[0].function.arguments or "{}"
+        return _loads_json_object(arguments)
+    return _loads_json_object(message.content or "{}")
+
+
+def run_function_calling_agent(
+    system_prompt: str,
+    payload: dict,
+    model_env: str,
+    tools: list[dict],
+    max_turns: int = 6,
+    tool_call_log: list[dict] | None = None,
+    terminal_tool_names: set[str] | None = None,
+) -> dict:
+    """Run a small OpenAI function-calling loop and return the final JSON object."""
+    client = get_openai_client()
+    model = openai_model(model_env)
+    messages: list[dict[str, Any]] = [
+        {
+            "role": "system",
+            "content": (
+                f"{system_prompt}\n\n"
+                "Use the available functions as needed. "
+                "Return only strict JSON in the final response."
+            ),
+        },
+        {
+            "role": "user",
+            "content": f"Input JSON:\n{json.dumps(payload, ensure_ascii=True)}",
+        },
+    ]
+    tool_map = {tool["name"]: tool["execute"] for tool in tools}
+    tool_specs = [
+        {
+            "type": "function",
+            "function": {
+                "name": tool["name"],
+                "description": tool["description"],
+                "parameters": tool["parameters"],
+            },
+        }
+        for tool in tools
+    ]
+
+    for _ in range(max_turns):
+        response = client.chat.completions.create(
+            model=model,
+            messages=messages,
+            tools=tool_specs,
+            tool_choice="auto",
+        )
+        _record_openai_usage(model_env, model, response)
+        message = response.choices[0].message
+        tool_calls = getattr(message, "tool_calls", None) or []
+        if tool_calls:
+            terminal_result: dict | None = None
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": message.content,
+                    "tool_calls": [
+                        {
+                            "id": tool_call.id,
+                            "type": tool_call.type,
+                            "function": {
+                                "name": tool_call.function.name,
+                                "arguments": tool_call.function.arguments,
+                            },
+                        }
+                        for tool_call in tool_calls
+                    ],
+                }
+            )
+            for tool_call in tool_calls:
+                executor = tool_map.get(tool_call.function.name)
+                if tool_call_log is not None:
+                    try:
+                        arguments = json.loads(tool_call.function.arguments or "{}")
+                    except json.JSONDecodeError:
+                        arguments = {}
+                    tool_call_log.append(
+                        {
+                            "tool": tool_call.function.name,
+                            "arguments": arguments,
+                        }
+                    )
+                if terminal_tool_names and tool_call.function.name in terminal_tool_names:
+                    arguments = tool_call.function.arguments or "{}"
+                    terminal_result = _loads_json_object(arguments)
+                if executor is None:
+                    tool_result = {"error": f"Unknown tool: {tool_call.function.name}"}
+                else:
+                    try:
+                        arguments = json.loads(tool_call.function.arguments or "{}")
+                    except json.JSONDecodeError:
+                        arguments = {}
+                    tool_result = executor(arguments)
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tool_call.id,
+                        "content": json.dumps(tool_result, ensure_ascii=True),
+                    }
+                )
+            if terminal_result is not None:
+                return terminal_result
+            continue
+        return _loads_json_object(message.content or "{}")
+
+    raise MissingLocalAIError("Function-calling agent did not finish within the allowed turns.")
 
 
 def _generate_openai_json(system_prompt: str, payload: dict, model_env: str) -> dict:
@@ -97,31 +249,6 @@ def _generate_openai_json(system_prompt: str, payload: dict, model_env: str) -> 
     )
     _record_openai_usage(model_env, model, response)
     return _loads_json_object(response.choices[0].message.content or "{}")
-
-
-def _generate_ollama_json(system_prompt: str, payload: dict) -> dict:
-    base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-    model = os.getenv("OLLAMA_MODEL", "llama3.2:3b")
-    prompt = (
-        f"{system_prompt}\n\n"
-        "Return only valid JSON. Do not include markdown.\n\n"
-        f"Input JSON:\n{json.dumps(payload, ensure_ascii=True)}"
-    )
-    try:
-        response = requests.post(
-            f"{base_url}/api/generate",
-            json={"model": model, "prompt": prompt, "stream": False, "format": "json"},
-            timeout=120,
-        )
-        response.raise_for_status()
-    except requests.RequestException as exc:
-        raise MissingLocalAIError(
-            "AI_PROVIDER=ollama requires a running local Ollama server. "
-            "Install Ollama, run `ollama pull llama3.2:3b`, then start the app again. "
-            "Use AI_PROVIDER=demo if you want no local model."
-        ) from exc
-
-    return _loads_json_object(response.json().get("response", "{}"))
 
 
 def _loads_json_object(text: str) -> dict:

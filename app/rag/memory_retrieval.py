@@ -10,7 +10,7 @@ from app.rag.chroma_db import get_or_create_collection
 from app.rag.embeddings import embed_texts
 
 
-COLLECTION_NAME = "user_preference_memory"
+COLLECTION_NAME = "user_preference_memory_v1536"
 CHUNK_SIZE = 900
 CHUNK_OVERLAP = 160
 

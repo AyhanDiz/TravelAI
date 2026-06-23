@@ -2,8 +2,32 @@ from __future__ import annotations
 
 from app.models.activity import Activity
 from app.models.user_profile import UserProfile
+from app.services.avoidance import activity_conflicts_with_avoid, normalize_avoid_terms
 from app.services.interest_coverage import rebalance_for_interest_coverage
-from app.tools.openai_runtime import demo_fallback_enabled, generate_json
+from app.tools.openai_runtime import call_function_json, demo_fallback_enabled
+
+
+EVALUATION_FUNCTION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "evaluations": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "keep": {"type": "boolean"},
+                    "score": {"type": "integer", "minimum": 0, "maximum": 10},
+                    "reason": {"type": "string"},
+                },
+                "required": ["name", "keep", "score", "reason"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["evaluations"],
+    "additionalProperties": False,
+}
 
 
 def evaluate_activities(
@@ -44,7 +68,7 @@ def evaluate_activities(
     # GPT only receives a short, clean version of each candidate. It is not
     # allowed to invent new places; it only decides keep/remove + score.
     try:
-        data = generate_json(
+        data = call_function_json(
             system_prompt=(
                 "You are an Activity Evaluation Agent for a travel planner. "
                 "Your job is to judge whether each provided activity is a meaningful fit "
@@ -66,6 +90,9 @@ def evaluate_activities(
                 "activities": activity_payload,
             },
             model_env="OPENAI_ACTIVITY_EVALUATION_MODEL",
+            function_name="evaluate_activity_candidates",
+            function_description="Evaluate and score candidate activities for a travel itinerary.",
+            parameters=EVALUATION_FUNCTION_SCHEMA,
         )
     except Exception as exc:
         kept, report = _demo_evaluate_activities(activities, profile, limit)
@@ -197,7 +224,7 @@ def _apply_hard_category_guard(
     """Simple Python safety rule after GPT evaluation."""
     requested = {interest.lower() for interest in profile.interests}
     activity_text = f"{activity.name} {activity.category} {activity.description}".lower()
-    if _activity_conflicts_with_avoid(activity, _constraint_avoid_terms(constraints) or profile.avoid):
+    if activity_conflicts_with_avoid(activity, _constraint_avoid_terms(constraints) or profile.avoid):
         return (
             False,
             0,
@@ -217,24 +244,7 @@ def _constraint_avoid_terms(constraints: dict | None) -> list[str]:
     if not constraints:
         return []
     avoid = constraints.get("avoid") or []
-    return [str(item).strip().lower() for item in avoid if str(item).strip()]
-
-
-def _activity_conflicts_with_avoid(activity: Activity, avoid: list[str]) -> bool:
-    haystack = f"{activity.name} {activity.category} {activity.description}".lower()
-    avoid_text = " ".join(avoid).lower()
-    category = activity.category.strip().lower()
-    if not avoid_text:
-        return False
-    if category in {term.strip().lower() for term in avoid if term.strip()}:
-        return True
-    if any(term in avoid_text for term in ["museum", "museums", "museen"]):
-        return "museum" in haystack or "museen" in haystack or category == "museum"
-    if any(term in avoid_text for term in ["food", "restaurant", "restaurants", "cafe", "cafes"]):
-        return category == "food" or any(term in haystack for term in ["restaurant", "food", "cafe", "caf"])
-    if any(term in avoid_text for term in ["nightlife", "club", "clubs"]):
-        return category == "nightlife" or any(term in haystack for term in ["club", "nightlife", "bar"])
-    return any(term and term in haystack for term in avoid)
+    return normalize_avoid_terms([str(item) for item in avoid if str(item).strip()])
 
 
 def _overlaps_soft_request_hint(activity_text: str, request_hint_text: str) -> bool:

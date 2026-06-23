@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from functools import lru_cache
 
 import requests
 
@@ -13,57 +14,95 @@ RAIN_THRESHOLD = 60
 
 def get_weather(destination: str, days: int = 3) -> dict:
     """Return an agent-friendly forecast summary for validation and optimization."""
-    forecast = get_weather_forecast(destination, days=days)
+    weather_result = get_weather_forecast(destination, days=days)
+    forecast = weather_result["forecast"]
     rainy_days = [day for day in forecast if day["is_rainy"]]
+    summary = _build_summary(forecast)
+    if weather_result.get("warning"):
+        summary = f"{summary} {weather_result['warning']}"
     return {
-        "provider": "weatherapi" if _weather_api_key() else "fallback",
-        "summary": _build_summary(forecast),
+        "provider": weather_result["provider"],
+        "summary": summary,
         "rain_expected": bool(rainy_days),
         "max_rain_chance": max((day["rain_chance"] for day in forecast), default=0),
         "temperature_c": forecast[0]["avg_temp_c"] if forecast else None,
         "forecast": forecast,
+        **({"warning": weather_result["warning"]} if weather_result.get("warning") else {}),
     }
 
 
-def get_weather_forecast(city: str, days: int = 3) -> list[dict]:
+def build_fallback_weather(destination: str, days: int = 3, warning: str | None = None) -> dict:
+    city = normalize_destination(destination)
+    forecast = _fallback_forecast(city, max(1, min(int(days), 14)))
+    summary = _build_summary(forecast)
+    if warning:
+        summary = f"{summary} {warning}"
+    payload = {
+        "provider": "fallback" if not warning else "weatherapi_fallback",
+        "summary": summary,
+        "rain_expected": bool(any(day["is_rainy"] for day in forecast)),
+        "max_rain_chance": max((day["rain_chance"] for day in forecast), default=0),
+        "temperature_c": forecast[0]["avg_temp_c"] if forecast else None,
+        "forecast": forecast,
+    }
+    if warning:
+        payload["warning"] = warning
+    return payload
+
+
+@lru_cache(maxsize=128)
+def get_weather_forecast(city: str, days: int = 3) -> dict:
     api_key = _weather_api_key()
     days = max(1, min(int(days), 14))
     city = normalize_destination(city)
     if not api_key:
-        return _fallback_forecast(city, days)
+        return {"provider": "fallback", "forecast": _fallback_forecast(city, days)}
 
-    response = requests.get(
-        BASE_URL,
-        params={
-            "key": api_key,
-            "q": city,
-            "days": days,
-            "aqi": "no",
-            "alerts": "no",
-            "lang": "de",
-        },
-        timeout=20,
-    )
-    response.raise_for_status()
-    data = response.json()
-
-    forecast: list[dict] = []
-    for day in data["forecast"]["forecastday"]:
-        rain_chance = int(day["day"].get("daily_chance_of_rain") or 0)
-        forecast.append(
-            {
-                "date": day["date"],
-                "city": data["location"]["name"],
-                "country": data["location"]["country"],
-                "condition": day["day"]["condition"]["text"],
-                "avg_temp_c": round(day["day"]["avgtemp_c"], 1),
-                "max_temp_c": round(day["day"]["maxtemp_c"], 1),
-                "rain_chance": rain_chance,
-                "humidity": day["day"]["avghumidity"],
-                "is_rainy": rain_chance >= RAIN_THRESHOLD,
-            }
+    try:
+        response = requests.get(
+            BASE_URL,
+            params={
+                "key": api_key,
+                "q": city,
+                "days": days,
+                "aqi": "no",
+                "alerts": "no",
+                "lang": "de",
+            },
+            timeout=20,
         )
-    return forecast
+        response.raise_for_status()
+        data = response.json()
+
+        forecast: list[dict] = []
+        for day in data["forecast"]["forecastday"]:
+            rain_chance = int(day["day"].get("daily_chance_of_rain") or 0)
+            forecast.append(
+                {
+                    "date": day["date"],
+                    "city": data["location"]["name"],
+                    "country": data["location"]["country"],
+                    "condition": day["day"]["condition"]["text"],
+                    "avg_temp_c": round(day["day"]["avgtemp_c"], 1),
+                    "max_temp_c": round(day["day"]["maxtemp_c"], 1),
+                    "rain_chance": rain_chance,
+                    "humidity": day["day"]["avghumidity"],
+                    "is_rainy": rain_chance >= RAIN_THRESHOLD,
+                }
+            )
+        if not forecast:
+            raise ValueError("WeatherAPI returned no forecast days.")
+        return {
+            "provider": "weatherapi",
+            "forecast": forecast,
+        }
+    except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
+        warning = f"Weatherdaten konnten nicht geladen werden, daher wird ein Fallback genutzt. ({exc})"
+        return {
+            "provider": "weatherapi_fallback",
+            "warning": warning,
+            "forecast": _fallback_forecast(city, days),
+        }
 
 
 def _weather_api_key() -> str | None:

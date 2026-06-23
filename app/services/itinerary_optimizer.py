@@ -5,6 +5,7 @@ import re
 from app.models.activity import Activity
 from app.models.itinerary import Itinerary, ValidationResult
 from app.models.user_profile import UserProfile
+from app.services.avoidance import activity_conflicts_with_avoid
 from app.services.budget_strategy import add_budget_upgrades
 
 
@@ -18,9 +19,7 @@ def optimize_itinerary_rules(
     constraints: dict | None = None,
 ) -> Itinerary:
     avoid = profile.avoid if profile else []
-    safe_alternatives = [
-        activity for activity in alternatives if not _activity_conflicts_with_avoid(activity, avoid)
-    ]
+    safe_alternatives = [activity for activity in alternatives if not activity_conflicts_with_avoid(activity, avoid)]
     indoor_alternatives = [activity for activity in safe_alternatives if activity.indoor]
     cheap_alternatives = sorted(safe_alternatives, key=lambda activity: activity.cost)
 
@@ -71,7 +70,7 @@ def _replace_rain_conflict(
             reason = f"same category ({activity.category}) and rain chance is {rain_chance}%"
         else:
             reason = f"rain chance is {rain_chance}%"
-        _add_note(day, f"{activity.name} wurde wegen Regenrisiko durch {replacement.name} ersetzt ({reason}).")
+        _add_note(day, f"Replaced {activity.name} with {replacement.name} because {reason}.")
         return
 
 
@@ -83,11 +82,11 @@ def _trim_day(itinerary: Itinerary, day_number: int | None, profile: UserProfile
     max_activities = 2 if profile and profile.travel_style == "relaxed" else 3
     while len(day.activities) > max_activities:
         removed = day.activities.pop()
-        _add_note(day, f"{removed.name} wurde entfernt, damit der Tag entspannter bleibt.")
+        _add_note(day, f"Removed {removed.name} to simplify the day.")
 
     while day.total_duration_hours > 8 and day.activities:
         removed = day.activities.pop()
-        _add_note(day, f"{removed.name} wurde entfernt, um die Tagesdauer zu reduzieren.")
+        _add_note(day, f"Removed {removed.name} to reduce total duration.")
 
 
 def _reduce_budget(itinerary: Itinerary, budget: float, cheap_alternatives: list[Activity]) -> None:
@@ -102,10 +101,10 @@ def _reduce_budget(itinerary: Itinerary, budget: float, cheap_alternatives: list
         if replacement:
             index = day.activities.index(expensive)
             day.activities[index] = replacement
-            _add_note(day, f"{expensive.name} wurde durch {replacement.name} ersetzt, um im Budget zu bleiben.")
+            _add_note(day, f"Replaced {expensive.name} with {replacement.name} to reduce budget.")
             continue
         day.activities.remove(expensive)
-        _add_note(day, f"{expensive.name} wurde entfernt, um im Budget zu bleiben.")
+        _add_note(day, f"Removed {expensive.name} to reduce budget.")
 
 
 def _fill_empty_day(itinerary: Itinerary, day_number: int | None, alternatives: list[Activity]) -> None:
@@ -114,7 +113,7 @@ def _fill_empty_day(itinerary: Itinerary, day_number: int | None, alternatives: 
         return
     for replacement in _unused_activities(alternatives, itinerary, count=2):
         day.activities.append(replacement)
-        _add_note(day, f"{replacement.name} wurde ergaenzt, weil dieser Tag noch leer war.")
+        _add_note(day, f"Added {replacement.name} because the day was empty.")
 
 
 def _replace_preference_conflict(
@@ -132,7 +131,7 @@ def _replace_preference_conflict(
     safe_alternatives = [
         candidate
         for candidate in alternatives
-        if not _activity_conflicts_with_avoid(candidate, profile.avoid if profile else [])
+        if not activity_conflicts_with_avoid(candidate, profile.avoid if profile else [])
     ]
     replacement = _first_unused(safe_alternatives, itinerary)
     for index, activity in enumerate(day.activities):
@@ -140,10 +139,10 @@ def _replace_preference_conflict(
             continue
         if replacement:
             day.activities[index] = replacement
-            _add_note(day, f"{activity.name} wurde wegen Nutzerpraeferenzen durch {replacement.name} ersetzt.")
+            _add_note(day, f"Replaced {activity.name} with {replacement.name} because it conflicted with preferences.")
         else:
             day.activities.pop(index)
-            _add_note(day, f"{activity.name} wurde entfernt, weil es den Nutzerpraeferenzen widerspricht.")
+            _add_note(day, f"Removed {activity.name} because it conflicted with preferences.")
         return
 
 

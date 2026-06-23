@@ -18,14 +18,7 @@ NON_INTEREST_TERMS = {
     "low budget",
     "medium budget",
     "high budget",
-    "none",
-    "unknown",
-    "null",
-    "n/a",
-    "-",
 }
-
-NULL_TERMS = {"none", "unknown", "null", "n/a", "-", "keine", "kein"}
 
 
 def load_user_profile(user_id: str) -> UserProfile:
@@ -43,8 +36,22 @@ def load_user_profile(user_id: str) -> UserProfile:
 
 
 def list_user_ids() -> list[str]:
-    """Return all user ids known from ChromaDB memory."""
-    return list_memory_user_ids()
+    """Return only user ids with stored profile snapshots."""
+    collection = get_or_create_collection(COLLECTION_NAME)
+    result = collection.get(include=["metadatas"])
+    ids = result.get("ids") or []
+    metadatas = result.get("metadatas") or []
+    user_ids: set[str] = set()
+    for index, item_id in enumerate(ids):
+        metadata = metadatas[index] if index < len(metadatas) else {}
+        if str(metadata.get("memory_kind") or "").lower() != "profile_snapshot":
+            continue
+        user_id = str(metadata.get("user_id") or "").strip()
+        if not user_id:
+            user_id = str(item_id).removesuffix("_profile_snapshot")
+        if user_id:
+            user_ids.add(user_id)
+    return sorted(user_ids)
 
 
 def create_user_profile(user_id: str) -> UserProfile:
@@ -59,7 +66,7 @@ def save_user_profile(profile: UserProfile) -> None:
     safe_user_id = _safe_user_id(profile.user_id)
     profile.user_id = safe_user_id
     profile.interests = _clean_interests(_as_list(profile.interests))
-    profile.avoid = _clean_plain_values(profile.avoid)
+    profile.avoid = _merge_unique(_as_list(profile.avoid))
     profile.source_notes = _clean_source_notes(profile.source_notes)
     profile.past_destinations = normalize_destinations(_as_list(profile.past_destinations))
     profile.feedback_history = _as_list(profile.feedback_history)[-20:]
@@ -200,18 +207,6 @@ def _clean_interests(values) -> list[str]:
         for value in _as_list(values)
         if value.strip().lower() and value.strip().lower() not in NON_INTEREST_TERMS
     ]
-
-
-def _clean_plain_values(values) -> list[str]:
-    cleaned: list[str] = []
-    seen: set[str] = set()
-    for value in _as_list(values):
-        normalized = " ".join(str(value).strip().lower().split())
-        if not normalized or normalized in NULL_TERMS or normalized in seen:
-            continue
-        seen.add(normalized)
-        cleaned.append(normalized)
-    return cleaned
 
 
 def _clean_source_notes(value) -> list[str]:

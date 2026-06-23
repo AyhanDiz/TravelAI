@@ -4,8 +4,8 @@ import re
 
 from app.models.itinerary import Itinerary, ValidationIssue, ValidationResult
 from app.models.user_profile import UserProfile
+from app.services.avoidance import activity_conflicts_with_avoid, normalize_avoid_terms
 from app.services.budget_strategy import budget_utilization, target_budget_range
-from app.services.destination_normalizer import destination_matches_text, normalize_destination
 
 
 def validate_itinerary_rules(
@@ -17,7 +17,7 @@ def validate_itinerary_rules(
 ) -> ValidationResult:
     issues: list[ValidationIssue] = []
     constraints = constraints or {}
-    avoid_terms = _clean_terms((constraints.get("avoid") or []) + (profile.avoid if profile else []))
+    avoid_terms = normalize_avoid_terms((constraints.get("avoid") or []) + (profile.avoid if profile else []))
 
     if itinerary.total_cost > budget:
         issues.append(
@@ -75,7 +75,7 @@ def validate_itinerary_rules(
 
         if avoid_terms:
             for activity in day.activities:
-                if _activity_conflicts_with_avoid(activity, avoid_terms):
+                if activity_conflicts_with_avoid(activity, avoid_terms):
                     issues.append(
                         ValidationIssue(
                             severity="error",
@@ -138,7 +138,7 @@ def validate_itinerary_rules(
                 )
             )
 
-    expected_destination = normalize_destination(itinerary.destination)
+    expected_destination = itinerary.destination.strip().lower()
     if expected_destination:
         for day in itinerary.days:
             for activity in day.activities:
@@ -244,5 +244,5 @@ def _activity_has_foreign_location(activity, expected_destination: str) -> bool:
     address_match = re.search(r"address:\s*([^|]+)", description)
     if address_match:
         address = address_match.group(1).strip()
-        return bool(address and not destination_matches_text(expected_destination, address))
+        return bool(address and expected_destination not in address)
     return False
